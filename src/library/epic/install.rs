@@ -28,6 +28,9 @@ pub struct InstalledGame {
 /// The installed games; empty when the Epic Games launcher isn't installed.
 pub fn find() -> crate::Result<Vec<InstalledGame>> {
     let Some(data) = data_dir() else { return Ok(Vec::new()) };
+    if data.join("installations.jsonl").is_file() {
+        return Ok(preview_games(&std::fs::read_to_string(data.join("installations.jsonl"))?));
+    }
     let Ok(entries) = std::fs::read_dir(data.join("Manifests")) else { return Ok(Vec::new()) };
     let catalog = read_catalog(&data.join(r"Catalog\catcache.bin"));
     let mut games = Vec::new();
@@ -52,9 +55,51 @@ pub fn find() -> crate::Result<Vec<InstalledGame>> {
 
 /// `%ProgramData%\Epic\EpicGamesLauncher\Data`, when the launcher is installed.
 pub fn data_dir() -> Option<PathBuf> {
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let preview = PathBuf::from(local).join("com.epicgames.eglv2");
+        if preview.join("installations.jsonl").is_file() {
+            return Some(preview);
+        }
+    }
     let program_data = std::env::var_os("ProgramData")?;
     let dir = Path::new(&program_data).join(r"Epic\EpicGamesLauncher\Data");
     dir.is_dir().then_some(dir)
+}
+
+/// New EGS launcher: the install inventory is an append-only JSONL log.
+pub fn preview_records(text: &str) -> std::collections::BTreeMap<String, Value> {
+    let mut latest = std::collections::BTreeMap::new();
+    for line in text.lines() {
+        let Ok(record) = serde_json::from_str::<Value>(line) else { continue };
+        if let Some(id) = str_of(&record, "installationId") {
+            latest.insert(id.to_string(), record);
+        }
+    }
+    latest
+}
+
+fn preview_games(text: &str) -> Vec<InstalledGame> {
+    preview_records(text).into_values().filter_map(|record| {
+        if record.get("complete").and_then(Value::as_bool) != Some(true) {
+            return None;
+        }
+        if str_of(&record, "platform") != Some("Windows") { return None; }
+        let app_name = str_of(&record, "artifactId")?.to_string();
+        let install_dir = PathBuf::from(str_of(&record, "dir")?);
+        let exe = str_of(&record, "launchExecutable")?.replace('/', "\\");
+        if exe.is_empty() || app_name.starts_with("UE_") || exe.eq_ignore_ascii_case("AppProxy.exe")
+            || !install_dir.is_dir() { return None; }
+        let launch_exe = install_dir.join(exe);
+        if !launch_exe.is_file() { return None; }
+        let name = install_dir.file_name().and_then(|n| n.to_str()).unwrap_or(&app_name).to_string();
+        Some(InstalledGame {
+            app_name, name, install_dir, launch_exe,
+            namespace: str_of(&record, "namespace")?.to_string(),
+            item_id: str_of(&record, "itemId")?.to_string(),
+            art: Vec::new(),
+            cloud_saves: false,
+        })
+    }).collect()
 }
 
 /// A game from its manifest. Unfinished installs, add-ons (they name a main game or a host
@@ -128,6 +173,19 @@ fn str_of<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_inventory_keeps_latest_record_and_ignores_header() {
+        let text = r#"{"version":1,"entries":0}
+{"installationId":"fn","complete":false,"artifactId":"Fortnite"}
+{"installationId":"fn","complete":true,"artifactId":"Fortnite"}
+{"installationId":"gone","complete":true}
+{"installationId":"gone","complete":false}"#;
+        let records = preview_records(text);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records["fn"]["complete"], true);
+        assert_eq!(records["gone"]["complete"], false);
+    }
 
     #[test]
     fn manifest_of_a_game() {
