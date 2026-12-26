@@ -128,6 +128,18 @@ pub fn settings() -> Vec<(String, String)> {
 /// (`DownloadManager\DownloadState_*.json` isn't an empty list) or an install with a pending
 /// manifest (`Manifests\Pending`).
 pub fn busy(data: &Path) -> Option<&'static str> {
+    let preview = data.join("installations.jsonl");
+    if preview.is_file() {
+        let Ok(text) = std::fs::read_to_string(preview) else {
+            return Some("its installation inventory could not be read");
+        };
+        if super::install::preview_records(&text).values().any(|r| {
+            r.get("complete").and_then(Value::as_bool) != Some(true)
+                || r.get("pendingVersion").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+        }) {
+            return Some("it has a pending installation or update");
+        }
+    }
     let files = |dir: &Path| std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_file()).collect::<Vec<_>>();
     if !files(&data.join(r"Manifests\Pending")).is_empty() {
         return Some("it is installing or updating a game");
